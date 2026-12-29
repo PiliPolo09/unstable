@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "armiya",
+  "version": "1.0.0",
+  "name": "Armiya Tayogi",
+  "description": "1-100 botli armiya chaqiruvchi tayoq",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["uz.armiya.ArmiyaMod"],
+    "client": ["uz.armiya.client.ArmiyaClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
