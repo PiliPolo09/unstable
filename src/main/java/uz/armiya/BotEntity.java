@@ -1,5 +1,7 @@
-package uz.armiya;
+package uz.fightstick;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Predicate;
 import net.minecraft.block.Blocks;
@@ -11,6 +13,7 @@ import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.PotionContentsComponent;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.TntEntity;
 import net.minecraft.entity.ai.goal.SwimGoal;
 import net.minecraft.entity.attribute.DefaultAttributeContainer;
 import net.minecraft.entity.attribute.EntityAttributes;
@@ -29,8 +32,10 @@ import net.minecraft.inventory.SimpleInventory;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.Registries;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.sound.SoundEvents;
+import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
 import net.minecraft.util.collection.DefaultedList;
 import net.minecraft.util.math.BlockPos;
@@ -47,7 +52,13 @@ public class BotEntity extends HostileEntity {
     private int shieldOff, windCd, flightCd = 40, flightTime;
     private Flight flight = Flight.NONE;
     private int level = 1; // 0 oson, 1 o'rta, 2 qiyin
-    private boolean styled, legacy; // tayyor uslubda to'plamdagi hamma narsa ishlatiladi
+    private boolean styled; // to'plamdagi hamma narsa ishlatiladi
+    private int slamTicks, skill = 1, strafeTicks, strafeDir = 1, jumpCd, escapeCd = 100;
+    private boolean wemmbu, spearDive;
+    private int cannonCd = 200, cannonTicks, dives;
+    private Vec3d cannonMark;
+    private final List<TntEntity> shells = new ArrayList<>();
+    private Vec3d lastTarget = null, targetSpeed = Vec3d.ZERO;
     private int blockCd = 100, lavaCd = 120, cartCd = 100, crystalCd = 60, healPotionCd, fuse;
     private Entity bomb;
     private ItemStack handBeforeEating = null;
@@ -60,24 +71,43 @@ public class BotEntity extends HostileEntity {
 
     public static DefaultAttributeContainer.Builder attributes() {
         return HostileEntity.createHostileAttributes()
-                .add(EntityAttributes.MAX_HEALTH, 20.0)
+                .add(EntityAttributes.MAX_HEALTH, 40.0)
                 .add(EntityAttributes.MOVEMENT_SPEED, 0.32)
                 .add(EntityAttributes.ATTACK_DAMAGE, 1.0)
                 .add(EntityAttributes.ATTACK_SPEED, 4.0)
                 .add(EntityAttributes.FOLLOW_RANGE, 64.0);
     }
 
-    public void setup(UUID ownerId, DefaultedList<ItemStack> loadout, int level, int style) {
+    public void setup(UUID ownerId, Fighter fighter, DefaultedList<ItemStack> loadout, int level) {
         this.owner = ownerId;
-        this.styled = style != Styles.CUSTOM;
-        this.legacy = style == 27;
+        this.skill = fighter.skill();
         this.level = level;
+        this.styled = true;
+        this.wemmbu = fighter.name().equals("Wemmbu");
         getAttributeInstance(EntityAttributes.MOVEMENT_SPEED)
-                .setBaseValue(level == 0 ? 0.24 : level == 1 ? 0.28 : 0.32);
+                .setBaseValue((level == 0 ? 0.25 : level == 1 ? 0.29 : 0.32) + 0.005 * skill);
+        getAttributeInstance(EntityAttributes.MAX_HEALTH).setBaseValue(fighter.health());
+        setHealth((float) fighter.health());
         for (int i = 0; i < 36; i++) bag.setStack(i, loadout.get(i).copy());
         for (int i = 0; i < 4; i++) equipStack(ARMOR[i], loadout.get(36 + i).copy());
         equipStack(EquipmentSlot.OFFHAND, loadout.get(40).copy());
+        prepareShield();
+        setCustomName(Text.literal(fighter.name()));
+        setCustomNameVisible(true);
         setPersistent();
+    }
+
+    /** Har bir jangchida qalqon bor: avval totemlar ishlatiladi, tugagach qalqon. */
+    private void prepareShield() {
+        int totem = find(st -> st.isOf(Items.TOTEM_OF_UNDYING));
+        if (getOffHandStack().isOf(Items.SHIELD) && totem >= 0) {
+            ItemStack shield = getOffHandStack();
+            equipStack(EquipmentSlot.OFFHAND, bag.removeStack(totem));
+            bag.addStack(shield);
+        } else if (!getOffHandStack().isOf(Items.SHIELD) && find(st -> st.isOf(Items.SHIELD)) < 0) {
+            bag.addStack(new ItemStack(Items.SHIELD));
+        }
+        refillOffhand();
     }
 
     public boolean isOwner(UUID id) {
@@ -170,7 +200,7 @@ public class BotEntity extends HostileEntity {
 
         PlayerEntity target = owner == null ? null : world.getPlayerByUuid(owner);
         if (startDelay > 0) startDelay--;
-        if (startDelay > 0 || Army.frozen || target == null || !target.isAlive()
+        if (startDelay > 0 || Arena.frozen || target == null || !target.isAlive()
                 || target.isCreative() || target.isSpectator()) {
             getNavigation().stop();
             setTarget(null);
@@ -179,8 +209,22 @@ public class BotEntity extends HostileEntity {
         setTarget(target);
         lookAtEntity(target, 30, 30);
 
-        if (finishEating()) return;
+        Vec3d now = new Vec3d(target.getX(), target.getY(), target.getZ());
+        if (lastTarget != null) targetSpeed = now.subtract(lastTarget);
+        lastTarget = now;
+
         double dist = distanceTo(target);
+        if (finishEating()) {
+            // Ovqat yeyayotganda orqaga chekinadi
+            if (dist < 7 && age % 5 == 0) {
+                getNavigation().startMovingTo(getX() * 2 - target.getX(), getY(), getZ() * 2 - target.getZ(), 1.2);
+            }
+            return;
+        }
+        if (jumpCd > 0) jumpCd--;
+        if (slamTicks > 0) slamTicks--;
+        if (escapeCd > 0) escapeCd--;
+        if (escapeCd == 0 && skill >= 2 && getHealth() < getMaxHealth() * 0.3f && dist < 6 && escape(world, target)) return;
 
         if (flight != Flight.NONE) {
             fly(world, target);
@@ -188,9 +232,10 @@ public class BotEntity extends HostileEntity {
         }
         restoreChestplate();
 
-        if (getHealth() < (level == 0 ? 6 : 10) && healCd == 0 && startEating()) return;
+        if (getHealth() < getMaxHealth() * (level == 0 ? 0.3f : 0.55f) && healCd == 0 && startEating()) return;
         if (can(2) && startFlight(world, dist)) return;
         tickBomb(world);
+        if (wemmbu) orbitalCannon(world, target);
         if (usePotions(world)) return;
         if (can(1)) useUtility(world, target, dist);
         if (useBlocks(world, target, dist)) return;
@@ -208,7 +253,8 @@ public class BotEntity extends HostileEntity {
     private void melee(ServerWorld world, PlayerEntity target, double dist) {
         rangedCharge = 0;
         boolean falling = !isOnGround() && getVelocity().y < 0 && fallDistance > 1.5;
-        boolean found = (falling && hold(s -> s.isOf(Items.MACE)))
+        boolean found = (slamTicks > 0 && hold(s -> s.isOf(Items.MACE)))
+                || (falling && hold(s -> s.isOf(Items.MACE)))
                 || (can(1) && target.isBlocking() && hold(BotEntity::isAxe))
                 || (dist > 3.2 && hold(BotEntity::isSpear))
                 || hold(BotEntity::isSword) || hold(BotEntity::isSpear) || hold(BotEntity::isAxe)
@@ -231,24 +277,74 @@ public class BotEntity extends HostileEntity {
         }
 
         double reach = found && isSpear(getMainHandStack()) ? 4.3 : 3.0;
+        boolean smart = level > 0 && skill >= 2;
+
+        // Aylanib harakatlanish (strafe)
+        if (smart && dist < 4.5 && isOnGround()) {
+            if (--strafeTicks <= 0) {
+                strafeTicks = 8 + random.nextInt(14);
+                strafeDir = random.nextBoolean() ? 1 : -1;
+            }
+            double dx = target.getX() - getX();
+            double dz = target.getZ() - getZ();
+            double len = Math.max(0.1, Math.sqrt(dx * dx + dz * dz));
+            double push = 0.025 * skill;
+            addVelocity(-dz / len * push * strafeDir, 0, dx / len * push * strafeDir);
+        }
+        // Critical urish uchun sakrash
+        if (smart && level == 2 && jumpCd == 0 && attackCd == 6 && isOnGround() && dist < 3.5) {
+            jump();
+            jumpCd = 20;
+        }
+
         if (dist <= reach && attackCd == 0 && canSee(target)) {
             if (isUsingItem()) clearActiveItem();
-            swingHand(Hand.MAIN_HAND);
-            tryAttack(world, target);
+            strike(world, target);
             double speed = getAttributeValue(EntityAttributes.ATTACK_SPEED);
-            double slower = level == 0 ? 2.0 : level == 1 ? 1.4 : 1.0;
+            double slower = level == 0 ? 2.0 : level == 1 ? 1.3 : 1.0;
             attackCd = (int) Math.ceil(Math.max(10, 20 / Math.max(0.1, speed)) * slower);
-            if (legacy) attackCd = level == 0 ? 14 : level == 1 ? 10 : 6;
-        } else if (can(1) && dist < 5 && attackCd > 4 && shieldOff == 0 && getOffHandStack().isOf(Items.SHIELD)) {
+            // Stun slam: bolta qalqonni ochdi, darrov mace
+            if (smart && slamTicks == 0 && isAxe(getMainHandStack()) && has(st -> st.isOf(Items.MACE))) {
+                attackCd = 4;
+                slamTicks = 8;
+            }
+        } else if (level > 0 && dist < 5 && attackCd > 4 && shieldOff == 0 && getOffHandStack().isOf(Items.SHIELD)) {
             if (!isUsingItem()) setCurrentHand(Hand.OFF_HAND);
         } else if (isUsingItem() && getActiveHand() == Hand.OFF_HAND && dist >= 5) {
             clearActiveItem();
         }
     }
 
+    /** Bitta zarba: critical va qo'shimcha knockback bilan. */
+    private void strike(ServerWorld world, PlayerEntity target) {
+        swingHand(Hand.MAIN_HAND);
+        boolean crit = level > 0 && !isOnGround() && getVelocity().y < 0;
+        boolean sprintHit = level > 0 && skill >= 2 && isSprinting() && random.nextInt(4 - skill + 1) == 0;
+        if (crit) getAttributeInstance(EntityAttributes.ATTACK_DAMAGE).setBaseValue(1.0 + 2.0 * skill);
+        if (sprintHit && !target.isBlocking()) {
+            target.takeKnockback(0.35, getX() - target.getX(), getZ() - target.getZ());
+        }
+        tryAttack(world, target);
+        getAttributeInstance(EntityAttributes.ATTACK_DAMAGE).setBaseValue(1.0);
+    }
+
+    /** Joni oz qolganda pearl bilan qochadi. */
+    private boolean escape(ServerWorld world, PlayerEntity target) {
+        int slot = find(st -> st.isOf(Items.ENDER_PEARL));
+        if (slot < 0) return false;
+        ItemStack stack = bag.getStack(slot);
+        EnderPearlEntity pearl = new EnderPearlEntity(world, this, stack.copyWithCount(1));
+        ProjectileEntity.spawnWithVelocity(pearl, world, stack,
+                getX() - target.getX(), 3, getZ() - target.getZ(), 1.2f, 2);
+        stack.decrement(1);
+        escapeCd = 200;
+        healCd = 0;
+        return true;
+    }
+
     /** O'q sochilishi: katta son = yomonroq mo'ljal. */
     private float spread() {
-        return level == 0 ? 14 : level == 1 ? 8 : 3;
+        return (level == 0 ? 14 : level == 1 ? 8 : 4) - skill;
     }
 
     private boolean can(int needed) {
@@ -273,8 +369,9 @@ public class BotEntity extends HostileEntity {
         rangedCharge = 0;
         clearActiveItem();
 
-        double dx = target.getX() - getX();
-        double dz = target.getZ() - getZ();
+        double lead = level == 2 ? dist / 1.8 * (skill / 3.0) : 0;
+        double dx = target.getX() + targetSpeed.x * lead - getX();
+        double dz = target.getZ() + targetSpeed.z * lead - getZ();
         double dy = target.getY() + 1.0 - (getEyeY() - 0.1) + Math.sqrt(dx * dx + dz * dz) * 0.2;
         if (weapon.isOf(Items.TRIDENT)) {
             TridentEntity thrown = new TridentEntity(world, this, weapon.copy());
@@ -412,7 +509,7 @@ public class BotEntity extends HostileEntity {
             healPotionCd--;
             return false;
         }
-        int slot = getHealth() < 12 ? find(s -> isPotion(s) && isHealing(s)) : -1;
+        int slot = getHealth() < getMaxHealth() * 0.6f ? find(s -> isPotion(s) && isHealing(s)) : -1;
         if (slot < 0) slot = find(s -> isPotion(s) && isMissingBuff(s));
         if (slot < 0) return false;
         healPotionCd = level == 0 ? 80 : level == 1 ? 40 : 20;
@@ -518,6 +615,50 @@ public class BotEntity extends HostileEntity {
         world.createExplosion(this, pos.x, pos.y, pos.z, 3.5f, World.ExplosionSourceType.NONE);
     }
 
+    // ---------------- Orbital cannon ----------------
+
+    /** Ogohlantirib, belgilangan joyga osmondan TNT yog'diradi. Arena buzilmaydi. */
+    private void orbitalCannon(ServerWorld world, PlayerEntity target) {
+        if (cannonMark == null) {
+            if (cannonCd > 0) {
+                cannonCd--;
+                return;
+            }
+            cannonMark = new Vec3d(target.getX(), target.getY(), target.getZ());
+            cannonTicks = 30;
+            if (target instanceof ServerPlayerEntity player) {
+                player.sendMessage(Text.literal("Wemmbu: ORBITAL CANNON! Run!"), true);
+            }
+            for (int i = 0; i < 9; i++) {
+                double angle = i * Math.PI / 4;
+                double r = i == 8 ? 0 : 2.5;
+                TntEntity tnt = new TntEntity(world, cannonMark.x + Math.cos(angle) * r, cannonMark.y + 14,
+                        cannonMark.z + Math.sin(angle) * r, this);
+                tnt.setFuse(200);
+                world.spawnEntity(tnt);
+                shells.add(tnt);
+            }
+            return;
+        }
+        if (--cannonTicks > 0) return;
+        for (TntEntity tnt : shells) {
+            double x = tnt.getX();
+            double z = tnt.getZ();
+            tnt.discard();
+            world.createExplosion(this, x, cannonMark.y + 0.5, z, 2.5f, World.ExplosionSourceType.NONE);
+        }
+        shells.clear();
+        cannonMark = null;
+        cannonCd = level == 0 ? 600 : level == 1 ? 440 : 300;
+    }
+
+    @Override
+    public void remove(Entity.RemovalReason reason) {
+        for (TntEntity tnt : shells) tnt.discard();
+        shells.clear();
+        super.remove(reason);
+    }
+
     // ---------------- Elitra ----------------
 
     private boolean startFlight(ServerWorld world, double dist) {
@@ -562,7 +703,9 @@ public class BotEntity extends HostileEntity {
             if (mace && height > 9 && flat < 4) {
                 flight = Flight.DIVE;
                 setFlag(GLIDING_FLAG_INDEX, false);
-                hold(s -> s.isOf(Items.MACE));
+                // Navbatma-navbat: mace, keyin spear
+                spearDive = dives++ % 2 == 1 && hold(BotEntity::isSpear);
+                if (!spearDive) hold(s -> s.isOf(Items.MACE));
             } else if (!mace && distanceTo(target) < 3.5) {
                 hold(s -> isSword(s) || isSpear(s) || isAxe(s));
                 swingHand(Hand.MAIN_HAND);
@@ -571,9 +714,11 @@ public class BotEntity extends HostileEntity {
             }
         } else {
             setVelocity(dx * 0.25, Math.max(getVelocity().y - 0.08, -1.6), dz * 0.25);
-            if (distanceTo(target) < 3.8) {
+            if (distanceTo(target) < (spearDive ? 4.6 : 3.8)) {
                 swingHand(Hand.MAIN_HAND);
+                if (spearDive) getAttributeInstance(EntityAttributes.ATTACK_DAMAGE).setBaseValue(9.0);
                 tryAttack(world, target);
+                getAttributeInstance(EntityAttributes.ATTACK_DAMAGE).setBaseValue(1.0);
                 setVelocity(0, 0.4, 0);
                 onLanding();
                 endFlight();
@@ -585,7 +730,7 @@ public class BotEntity extends HostileEntity {
 
     private void endFlight() {
         flight = Flight.NONE;
-        flightCd = 100;
+        flightCd = wemmbu ? 40 : 100;
         setFlag(GLIDING_FLAG_INDEX, false);
     }
 
